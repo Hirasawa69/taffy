@@ -476,7 +476,10 @@ pub fn compute_block_layout(
 
     // Margins of children can collapse through the top edge of a box of any height, and their floats
     // reach out of it, when it is in its parent's formatting context. Its parent measures itself by both.
-    let reaches_parent_bfc = block_ctx.is_some() && !establishes_new_bfc && tree.child_count(node_id) > 0;
+    let reaches_parent_bfc = block_ctx.is_some()
+        && !establishes_new_bfc
+        && tree.child_count(node_id) > 0
+        && ((padding.top == 0.0 && border.top == 0.0) || tree.may_hold_floats(node_id));
 
     // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
     // is ComputeSize (and thus the container's size is all that we're interested in)
@@ -538,7 +541,6 @@ fn compute_inner(
     let style = tree.get_block_container_style(node_id);
     let raw_padding = style.padding();
     let raw_border = style.border();
-    let raw_margin = style.margin();
     let aspect_ratio = style.aspect_ratio();
     let padding = raw_padding.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let border = raw_border.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
@@ -651,13 +653,14 @@ fn compute_inner(
         intrinsic_width.maybe_clamp(min_size.width, max_size.width).maybe_max(Some(padding_border_size.width))
     });
 
-    // Short-circuit if computing size and both dimensions known, unless the parent's formatting
-    // context takes margins and floats of the children (see `compute_block_layout`)
-    if let (RunMode::ComputeSize, Some(container_outer_height), true) =
-        (run_mode, known_dimensions.height, block_ctx.is_bfc_root() || items.is_empty())
+    // If computing size and both dimensions known, only what the parent's formatting context takes of
+    // the children is left to find: their floats, and the margins that leave the box at its top
+    let only_leaving = run_mode == RunMode::ComputeSize && known_dimensions.height.is_some();
+    if let (true, true, Some(container_outer_height)) = (only_leaving, block_ctx.is_bfc_root(), known_dimensions.height)
     {
         return LayoutOutput::from_outer_size(Size { width: container_outer_width, height: container_outer_height });
     }
+    let only_top_margin = only_leaving && !own_margins_collapse_with_children.end && !tree.may_hold_floats(node_id);
 
     // We can also short-circuit if the width is known and only the width has been requested.
     if run_mode == RunMode::ComputeSize && inputs.axis == RequestedAxis::Horizontal {
@@ -705,6 +708,7 @@ fn compute_inner(
         direction,
         own_margins_collapse_with_children,
         children_margins_adjoin_own_edges,
+        only_top_margin,
         #[cfg(feature = "content_size")]
         is_scroll_container,
         block_ctx,
@@ -809,18 +813,17 @@ fn compute_inner(
         #[cfg(feature = "content_size")]
         scrollable_overflow_rect: Rect::ZERO,
         baselines: Baselines::from_first(first_baseline),
+        // The margins of the children that leave the box: the parent collapses the box's own with them.
+        // `Cache` does not keep the measured size of a box that has some.
         top_margin: if own_margins_collapse_with_children.start {
             first_child_top_margin_set
         } else {
-            let margin_top = raw_margin.top.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
-            CollapsibleMarginSet::from_margin(margin_top)
+            CollapsibleMarginSet::ZERO
         },
         bottom_margin: if own_bottom_margin_collapses_with_children {
             last_child_bottom_margin_set
         } else {
-            let margin_bottom =
-                raw_margin.bottom.resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
-            CollapsibleMarginSet::from_margin(margin_bottom)
+            CollapsibleMarginSet::ZERO
         },
         margins_can_collapse_through: can_be_collapsed_through,
         oof_candidates: OofCandidates::NONE,
@@ -1149,6 +1152,7 @@ fn perform_final_layout_on_in_flow_children(
     direction: Direction,
     own_margins_collapse_with_children: Line<bool>,
     children_margins_adjoin_own_edges: Line<bool>,
+    only_top_margin: bool,
     #[cfg(feature = "content_size")] is_scroll_container: bool,
     block_ctx: &mut BlockContext<'_>,
 ) -> (Rect<f32>, f32, CollapsibleMarginSet, CollapsibleMarginSet, Option<f32>) {
@@ -1201,6 +1205,10 @@ fn perform_final_layout_on_in_flow_children(
     let has_active_floats = false;
 
     for item in items.iter_mut() {
+        // The margins from here on do not reach the top of the container
+        if only_top_margin && !is_collapsing_with_first_margin_set {
+            break;
+        }
         if item.position.is_out_of_flow() {
             let x = match direction {
                 Direction::Ltr => resolved_content_box_inset.left,

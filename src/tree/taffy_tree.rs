@@ -288,7 +288,7 @@ where
         &mut self,
         node_id: NodeId,
         inputs: LayoutInput,
-        #[cfg(feature = "block_layout")] block_ctx: Option<&mut BlockContext<'_>>,
+        #[cfg(feature = "block_layout")] mut block_ctx: Option<&mut BlockContext<'_>>,
     ) -> LayoutOutput {
         // If RunMode is PerformHiddenLayout then this indicates that an ancestor node is `Display::None`
         // and thus that we should lay out this node using hidden layout regardless of it's own display style.
@@ -297,12 +297,17 @@ where
             return compute_hidden_layout(self, node_id);
         }
 
+        #[cfg(feature = "float_layout")]
+        let floats_before = block_ctx.as_deref().map(BlockContext::float_mark);
+
         // We run the following wrapped in "compute_cached_layout", which will check the cache for an entry matching the node and inputs and:
         //   - Return that entry if exists
         //   - Else call the passed closure (below) to compute the result
         //
         // If there was no cache match and a new result needs to be computed then that result will be added to the cache
-        compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
+        let output = compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
+            #[cfg(feature = "block_layout")]
+            let block_ctx = block_ctx.as_deref_mut();
             let display_mode = tree.taffy.nodes[node_id.into()].style.display;
             let has_children = tree.child_count(node_id) > 0;
 
@@ -339,7 +344,17 @@ where
             }
 
             output
-        })
+        });
+
+        // The floats a measured node placed in the formatting context around it are not in its size
+        #[cfg(feature = "float_layout")]
+        if inputs.run_mode == RunMode::ComputeSize
+            && floats_before != block_ctx.as_deref().map(BlockContext::float_mark)
+        {
+            self.taffy.nodes[node_id.into()].cache.forget_measured();
+        }
+
+        output
     }
 }
 

@@ -92,3 +92,68 @@ fn definite_height_block_passes_margins_and_floats_when_measured() {
         assert_eq!(taffy.layout(root).unwrap().size.height, height);
     }
 }
+
+/// What leaves a block of a definite height is the same each time it is measured, and the margins
+/// that stay in it or are its own count once.
+#[cfg(all(feature = "flexbox", feature = "float_layout"))]
+#[test]
+fn definite_height_block_measures_as_it_is_laid_out() {
+    use taffy::style::Float;
+
+    let block = |margin: f32, height: Dimension| block(margin, margin, height);
+    let float = || Style {
+        display: Display::Block,
+        float: Float::Left,
+        size: Size::from_lengths(10.0, 80.0),
+        ..Default::default()
+    };
+    let padded = |padding: f32| Style {
+        padding: Rect { top: length(padding), bottom: zero(), left: zero(), right: zero() },
+        ..block(5.0, length(30.0))
+    };
+    let hidden = || Style { display: Display::None, ..Default::default() };
+    // A block, its children, and the height of the item that holds it between two 20 px high blocks
+    for (index, (parent, children, height)) in [
+        (block(0.0, length(30.0)), vec![float()], 100.0),
+        (padded(0.0), vec![float()], 105.0),
+        (padded(1.0), vec![float()], 106.0),
+        // The margins of the first child and of those before it collapsed through leave, and only they
+        (
+            block(0.0, length(30.0)),
+            vec![block(0.0, length(0.0)), block(9.0, length(0.0)), block(7.0, length(5.0))],
+            79.0,
+        ),
+        (block(0.0, length(30.0)), vec![block(2.0, length(5.0)), block(9.0, length(5.0))], 72.0),
+        (padded(0.0), vec![block(9.0, length(5.0))], 84.0),
+        (padded(1.0), vec![block(9.0, length(5.0))], 80.0),
+        // One of no height is collapsed through, whatever it holds without a box
+        (block(6.0, length(0.0)), vec![hidden()], 46.0),
+        (block(6.0, length(0.0)), vec![hidden(), block(8.0, length(0.0))], 48.0),
+        (block(6.0, length(0.0)), vec![block(8.0, length(5.0))], 54.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut taffy = new_test_tree();
+        let children = children.into_iter().map(|child| taffy.new_leaf(child).unwrap()).collect::<Vec<_>>();
+        let before = taffy.new_leaf(block(0.0, length(20.0))).unwrap();
+        let definite = taffy.new_with_children(parent, &children).unwrap();
+        let after = taffy.new_leaf(block(0.0, length(20.0))).unwrap();
+        let item = taffy.new_with_children(block(0.0, auto()), &[before, definite, after]).unwrap();
+        // An item is measured more than once before it is laid out
+        let container = |direction| Style {
+            display: Display::Flex,
+            flex_direction: direction,
+            align_items: AlignItems::START,
+            ..Default::default()
+        };
+        let column = taffy.new_with_children(container(FlexDirection::Column), &[item]).unwrap();
+        let row = taffy.new_with_children(container(FlexDirection::Row), &[column]).unwrap();
+        taffy.compute_layout(row, Size::MAX_CONTENT).unwrap();
+        let reach = taffy.layout(after).unwrap().location.y + 20.0;
+        let reach = if index < 3 { height } else { reach };
+        assert_eq!(reach, height, "laid out, case {index}");
+        assert_eq!(taffy.layout(item).unwrap().size.height, height, "measured, case {index}");
+        assert_eq!(taffy.layout(row).unwrap().size.height, height, "measured around, case {index}");
+    }
+}

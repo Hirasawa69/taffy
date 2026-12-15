@@ -373,6 +373,13 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
     /// Interpreted in the container's axes (see [`LayoutPartialTree::get_core_container_style`]).
     fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_>;
 
+    /// Whether the node may hold a float, at any depth, that it places in the block formatting context
+    /// around it. A tree that knows of none lets a box of a definite height be measured by less of its content.
+    fn may_hold_floats(&self, node_id: NodeId) -> bool {
+        let _ = node_id;
+        true
+    }
+
     /// Compute the specified node's size or full layout given the specified constraints
     #[cfg(feature = "block_layout")]
     fn compute_block_child_layout(
