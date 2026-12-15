@@ -48,3 +48,47 @@ fn layout_margin_excludes_collapsed_margins() {
     assert_eq!(sibling_layout.location.y, 53.0);
     assert_eq!(sibling_layout.margin.top, 30.0);
 }
+
+/// A block of a definite height passes its first child's top margin and its floats to the
+/// formatting context it is in when that is measured too, as when it is laid out.
+#[cfg(all(feature = "flexbox", feature = "float_layout"))]
+#[test]
+fn definite_height_block_passes_margins_and_floats_when_measured() {
+    use taffy::style::Float;
+
+    let block = |height: f32| Style {
+        display: Display::Block,
+        size: Size { width: auto(), height: length(height) },
+        ..Default::default()
+    };
+    let margin = |top: f32| Rect { top: length(top), right: zero(), bottom: length(top), left: zero() };
+    // The child of a 30 px high block, and the height of the item around both that block and a
+    // 20 px high one after it.
+    for (child, height) in [
+        (Style { margin: margin(16.0), ..block(20.0) }, 66.0),
+        (Style { float: Float::Left, size: Size::from_lengths(10.0, 80.0), ..block(0.0) }, 80.0),
+        (block(20.0), 50.0),
+    ] {
+        let mut taffy = new_test_tree();
+        let child = taffy.new_leaf(child).unwrap();
+        let definite = taffy.new_with_children(block(30.0), &[child]).unwrap();
+        let after = taffy.new_leaf(block(20.0)).unwrap();
+        let item = taffy
+            .new_with_children(Style { display: Display::Block, ..Default::default() }, &[definite, after])
+            .unwrap();
+        let root = taffy
+            .new_with_children(
+                Style {
+                    display: Display::Flex,
+                    align_items: AlignItems::START,
+                    size: Size { width: length(200.0), height: auto() },
+                    ..Default::default()
+                },
+                &[item],
+            )
+            .unwrap();
+        taffy.compute_layout(root, Size::MAX_CONTENT).unwrap();
+        assert_eq!(taffy.layout(item).unwrap().size.height, height);
+        assert_eq!(taffy.layout(root).unwrap().size.height, height);
+    }
+}

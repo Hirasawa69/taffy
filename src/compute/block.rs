@@ -474,11 +474,17 @@ pub fn compute_block_layout(
     let styled_based_known_dimensions =
         known_dimensions.or(min_max_definite_size).or(clamped_style_size).maybe_max(padding_border_size);
 
+    // Margins of children can collapse through the top edge of a box of any height, and their floats
+    // reach out of it, when it is in its parent's formatting context. Its parent measures itself by both.
+    let reaches_parent_bfc = block_ctx.is_some() && !establishes_new_bfc && tree.child_count(node_id) > 0;
+
     // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
     // is ComputeSize (and thus the container's size is all that we're interested in)
     if run_mode == RunMode::ComputeSize {
         if let Size { width: Some(width), height: Some(height) } = styled_based_known_dimensions {
-            return LayoutOutput::from_outer_size(Size { width, height });
+            if !reaches_parent_bfc || inputs.axis == RequestedAxis::Horizontal {
+                return LayoutOutput::from_outer_size(Size { width, height });
+            }
         }
 
         // We can also short-circuit if the width is known and only the width has been requested.
@@ -645,8 +651,11 @@ fn compute_inner(
         intrinsic_width.maybe_clamp(min_size.width, max_size.width).maybe_max(Some(padding_border_size.width))
     });
 
-    // Short-circuit if computing size and both dimensions known
-    if let (RunMode::ComputeSize, Some(container_outer_height)) = (run_mode, known_dimensions.height) {
+    // Short-circuit if computing size and both dimensions known, unless the parent's formatting
+    // context takes margins and floats of the children (see `compute_block_layout`)
+    if let (RunMode::ComputeSize, Some(container_outer_height), true) =
+        (run_mode, known_dimensions.height, block_ctx.is_bfc_root() || items.is_empty())
+    {
         return LayoutOutput::from_outer_size(Size { width: container_outer_width, height: container_outer_height });
     }
 
