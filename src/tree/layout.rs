@@ -235,7 +235,11 @@ pub enum AxisStaticEdge {
     /// Align the start (left/top) edge of the box's margin box to the start of the area
     Start,
     /// Center the box within the area
-    Center,
+    Center {
+        /// Whether the axis starts at the end (right/bottom) edge. The start side gets the smaller half of a free
+        /// space that does not halve into whole 1/60 px units.
+        reversed: bool,
+    },
     /// Align the end (right/bottom) edge of the box's margin box to the end of the area
     End,
 }
@@ -310,7 +314,7 @@ impl AxisStaticPosition {
         fn edge_for(keyword: AlignItemsKeyword, axis_is_rtl: bool) -> AxisStaticEdge {
             let start_position = !matches!(keyword, AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd) ^ axis_is_rtl;
             match keyword {
-                AlignItemsKeyword::Center => AxisStaticEdge::Center,
+                AlignItemsKeyword::Center => AxisStaticEdge::Center { reversed: axis_is_rtl },
                 _ if start_position => AxisStaticEdge::Start,
                 _ => AxisStaticEdge::End,
             }

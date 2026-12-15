@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod initial_containing_block {
     use taffy::prelude::*;
+    use taffy::style::Direction;
     use taffy::Point;
 
     const VIEWPORT: Size<AvailableSpace> =
@@ -30,6 +31,34 @@ mod initial_containing_block {
         let layout = tree.layout(root).unwrap();
         assert_eq!(layout.location, Point { x: 10.0, y: 20.0 });
         assert_eq!(layout.size.width, 780.0);
+    }
+
+    #[test]
+    fn root_is_clamped_and_takes_auto_margins() {
+        for (direction, left, right, x) in [
+            (Direction::Ltr, auto(), auto(), 200.0),
+            (Direction::Rtl, auto(), auto(), 200.0),
+            (Direction::Ltr, auto(), length(50.0), 350.0),
+            (Direction::Rtl, length(50.0), auto(), 50.0),
+            (Direction::Ltr, length(50.0), length(0.0), 50.0),
+            (Direction::Rtl, length(0.0), length(50.0), 350.0),
+        ] {
+            let mut tree: TaffyTree<()> = TaffyTree::new();
+            let root = tree
+                .new_leaf(Style {
+                    display: Display::Block,
+                    direction,
+                    max_size: Size { width: length(400.0), height: auto() },
+                    margin: Rect { left, right, top: auto(), bottom: auto() },
+                    ..Default::default()
+                })
+                .unwrap();
+            tree.compute_layout(root, VIEWPORT).unwrap();
+
+            let layout = tree.layout(root).unwrap();
+            assert_eq!(layout.location, Point { x, y: 0.0 }, "{direction:?} {left:?} {right:?}");
+            assert_eq!(layout.size.width, 400.0);
+        }
     }
 
     #[test]

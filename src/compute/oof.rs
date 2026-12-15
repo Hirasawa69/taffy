@@ -15,10 +15,11 @@ use crate::tree::{
     AxisStaticPosition, Layout, LayoutContainingBlock, LayoutInput, LayoutOutput, LayoutPartialTreeExt, NodeId,
     OofCandidate, OofCandidates, OofPositioningArea, RequestedAxis, RunMode, SizingMode,
 };
-use crate::util::sys::{ceil, f32_max, floor, round, Vec};
+use crate::util::sys::{f32_max, Vec};
 use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
 use crate::{AxisStaticEdge, BoxSizing, Direction};
 
+use super::common::alignment::centered_offset;
 #[cfg(feature = "content_size")]
 use super::common::scrollable_overflow::compute_scrollable_overflow_contribution;
 use super::common::sizing_keyword::resolve_absolute_sizing_keywords;
@@ -64,7 +65,9 @@ fn align_in_line(container: Line<f32>, size: f32, edge: AxisStaticEdge) -> f32 {
     match edge {
         AxisStaticEdge::Start => container.start,
         AxisStaticEdge::End => container.end - size,
-        AxisStaticEdge::Center => (container.start + container.end - size) / 2.0,
+        AxisStaticEdge::Center { reversed } => {
+            container.start + centered_offset(container.end - container.start - size, reversed)
+        }
     }
 }
 
@@ -112,7 +115,7 @@ impl OofAlignment {
     /// size has been determined. `Normal` and `Stretch` behave as `Start`.
     fn physical_edge(self, reversed: bool) -> AxisStaticEdge {
         match (self, reversed) {
-            (Self::Center, _) => AxisStaticEdge::Center,
+            (Self::Center, _) => AxisStaticEdge::Center { reversed },
             (Self::End, false) | (Self::Normal | Self::Stretch | Self::Start, true) => AxisStaticEdge::End,
             (Self::End, true) | (Self::Normal | Self::Stretch | Self::Start, false) => AxisStaticEdge::Start,
         }
@@ -180,7 +183,7 @@ impl OofAxis {
                 let imcb = match sp.align.keyword {
                     AxisStaticEdge::Start => Line { start: sp.area.start, end: self.cb_size },
                     AxisStaticEdge::End => Line { start: 0.0, end: sp.area.end },
-                    AxisStaticEdge::Center => {
+                    AxisStaticEdge::Center { .. } => {
                         // Center the IMCB on the static position rectangle's center, bounded by
                         // the nearer edge of the containing block
                         let center = (sp.area.start + sp.area.end) / 2.0;
@@ -254,12 +257,7 @@ impl OofAxis {
                         Line { start: 0.0, end: free_space }
                     }
                 } else {
-                    // Gecko halves the free space in whole 1/60 px units, the integer division
-                    // truncating toward zero, and gives the end margin the rest
-                    // (`ReflowInput::ComputeAbsPos{Inline,Block}AutoMargin`)
-                    let half_units = round(free_space * 60.0) / 2.0;
-                    let half_units = if half_units < 0.0 { ceil(half_units) } else { floor(half_units) };
-                    let start = half_units / 60.0;
+                    let start = centered_offset(free_space, self.reversed);
                     Line { start, end: free_space - start }
                 }
             }
@@ -887,7 +885,8 @@ mod tests {
 
     #[test]
     fn center_alignment() {
-        let sp_x = sp(AREA, AxisStaticEdge::Center, AlignmentSafety::Unsafe, AxisStaticEdge::Center);
+        let center = AxisStaticEdge::Center { reversed: false };
+        let sp_x = sp(AREA, center, AlignmentSafety::Unsafe, center);
         assert_eq!(resolve_x(sp_x, 20.0, NO_MARGIN), 50.0);
         // Center offsets by half the margin difference
         assert_eq!(resolve_x(sp_x, 20.0, MARGIN), 45.0);

@@ -6,6 +6,8 @@ mod hand_written {
     mod block_replaced;
     mod border_and_padding;
     mod caching;
+    #[cfg(all(feature = "flexbox", feature = "grid", feature = "block_layout"))]
+    mod centering;
     mod compressible_replaced;
     mod detailed_grid_info;
     mod fit_content_calc;

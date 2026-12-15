@@ -1,7 +1,9 @@
 #![cfg(feature = "float_layout")]
+use taffy::compute::FloatContext;
 use taffy::geometry::Point;
 use taffy::prelude::*;
-use taffy::style::{Clear, Direction, Float};
+
+use taffy::style::{Clear, Direction, Float, FloatDirection, TextAlign};
 use taffy_test_helpers::new_test_tree;
 
 /// Regression test for <https://wpt.live/css/CSS2/floats-clear/floats-146.xht>
@@ -152,7 +154,7 @@ fn float_beside_existing_float_moves_down_instead_of_overflowing() {
 
 /// Regression test for auto-margins-used-values-with-floats.tentative.html.
 #[test]
-fn auto_margins_include_float_avoidance_offsets() {
+fn auto_margins_exclude_float_avoidance_offsets() {
     for direction in [Direction::Ltr, Direction::Rtl] {
         for (left_float_width, right_float_width) in [(0.0, 20.0), (20.0, 0.0), (20.0, 20.0), (0.0, 0.0)] {
             let mut taffy = new_test_tree();
@@ -204,8 +206,8 @@ fn auto_margins_include_float_avoidance_offsets() {
                     Point { x: 5.0 + left_float_width + left_gap, y: 5.0 + index as f32 * 10.0 }
                 );
                 assert_eq!(layout.size, Size { width: 40.0, height: 10.0 });
-                assert_eq!(layout.margin.left, if left_auto { left_float_width + alignment_margin } else { 0.0 });
-                assert_eq!(layout.margin.right, if right_auto { right_float_width + alignment_margin } else { 0.0 });
+                assert_eq!(layout.margin.left, if left_auto { alignment_margin } else { 0.0 });
+                assert_eq!(layout.margin.right, if right_auto { alignment_margin } else { 0.0 });
                 assert_eq!(layout.margin.top, 0.0);
                 assert_eq!(layout.margin.bottom, 0.0);
             }
@@ -264,8 +266,8 @@ fn float_avoiding_auto_margins_in_nested_block_ignore_relative_insets_and_cleara
 
         let relative_layout = taffy.layout(relative_box).unwrap();
         assert_eq!(relative_layout.location, Point { x: 47.0, y: 0.0 });
-        assert_eq!(relative_layout.margin.left, 32.0);
-        assert_eq!(relative_layout.margin.right, 38.0);
+        assert_eq!(relative_layout.margin.left, 20.0);
+        assert_eq!(relative_layout.margin.right, 20.0);
         let cleared_layout = taffy.layout(cleared_box).unwrap();
         assert_eq!(cleared_layout.location, Point { x: 43.0, y: 40.0 });
         assert_eq!(cleared_layout.margin.left, 35.0);
@@ -274,5 +276,107 @@ fn float_avoiding_auto_margins_in_nested_block_ignore_relative_insets_and_cleara
         assert_eq!(nested_layout.location, Point { x: 30.0, y: 10.0 });
         assert_eq!(nested_layout.margin.left, 20.0);
         assert_eq!(nested_layout.margin.right, 30.0);
+    }
+}
+
+/// A block formatting context root next to a float that legacy `text-align` aligns takes its place within the
+/// space that the float leaves over
+#[test]
+fn legacy_text_align_aligns_float_avoiding_box_in_the_space_floats_leave() {
+    for (text_align, direction, x) in [
+        (TextAlign::Auto, Direction::Ltr, 20.0),
+        (TextAlign::Auto, Direction::Rtl, 60.0),
+        (TextAlign::LegacyLeft, Direction::Rtl, 20.0),
+        (TextAlign::LegacyCenter, Direction::Ltr, 40.0),
+        (TextAlign::LegacyCenter, Direction::Rtl, 40.0),
+        (TextAlign::LegacyRight, Direction::Ltr, 60.0),
+    ] {
+        let mut taffy = new_test_tree();
+        let float = taffy.new_leaf(float_block(20.0, 10.0, Float::Left)).unwrap();
+        let aligned = taffy
+            .new_leaf(Style {
+                display: Display::FlowRoot,
+                size: Size { width: length(40.0), height: length(10.0) },
+                ..Default::default()
+            })
+            .unwrap();
+        let root = taffy
+            .new_with_children(
+                Style {
+                    display: Display::FlowRoot,
+                    direction,
+                    text_align,
+                    size: Size { width: length(100.0), height: auto() },
+                    ..Default::default()
+                },
+                &[float, aligned],
+            )
+            .unwrap();
+        taffy.compute_layout(root, Size::MAX_CONTENT).unwrap();
+        let location = taffy.layout(aligned).unwrap().location;
+        assert_eq!(location, Point { x, y: 0.0 }, "{text_align:?} {direction:?}");
+    }
+}
+
+/// The floats in a block are placed relative to where `direction`, `auto` margins and legacy `text-align` put it
+#[test]
+fn floats_go_by_the_aligned_position_of_the_block_they_are_in() {
+    let zero_margin = Rect { left: length(0.0), right: length(0.0), top: length(0.0), bottom: length(0.0) };
+    let wide_margin = Rect { left: length(80.0), right: length(40.0), ..zero_margin };
+    let auto_margin = Rect { left: auto(), right: auto(), ..zero_margin };
+    for (text_align, direction, margin, block_x, float_x) in [
+        (TextAlign::Auto, Direction::Ltr, zero_margin, 0.0, 15.0),
+        (TextAlign::Auto, Direction::Rtl, zero_margin, 50.0, 0.0),
+        (TextAlign::LegacyCenter, Direction::Ltr, zero_margin, 25.0, 0.0),
+        (TextAlign::LegacyRight, Direction::Ltr, zero_margin, 50.0, 0.0),
+        (TextAlign::Auto, Direction::Ltr, auto_margin, 25.0, 0.0),
+        // Over-constrained: the block sticks out at the end side
+        (TextAlign::Auto, Direction::Ltr, wide_margin, 80.0, 0.0),
+        (TextAlign::Auto, Direction::Rtl, wide_margin, 10.0, 5.0),
+    ] {
+        let mut taffy = new_test_tree();
+        let outer_float = taffy.new_leaf(float_block(15.0, 10.0, Float::Left)).unwrap();
+        let inner_float = taffy.new_leaf(float_block(10.0, 10.0, Float::Left)).unwrap();
+        let block = taffy
+            .new_with_children(
+                Style {
+                    display: Display::Block,
+                    size: Size { width: length(50.0), height: auto() },
+                    margin,
+                    ..Default::default()
+                },
+                &[inner_float],
+            )
+            .unwrap();
+        let root = taffy
+            .new_with_children(
+                Style {
+                    display: Display::FlowRoot,
+                    direction,
+                    text_align,
+                    size: Size { width: length(100.0), height: auto() },
+                    ..Default::default()
+                },
+                &[outer_float, block],
+            )
+            .unwrap();
+        taffy.compute_layout(root, Size::MAX_CONTENT).unwrap();
+        let case = format!("{text_align:?} {direction:?} {margin:?}");
+        assert_eq!(taffy.layout(block).unwrap().location.x, block_x, "{case}");
+        assert_eq!(taffy.layout(inner_float).unwrap().location.x, float_x, "{case}");
+    }
+}
+
+/// The side of a content slot that has no float ends where the containing block does, also past the edge of the
+/// Block Formatting Context
+#[test]
+fn content_slot_is_limited_only_at_the_side_of_the_float() {
+    let mut context = FloatContext::new();
+    context.set_width(100.0);
+    let float_size = Size { width: 15.0, height: 10.0 };
+    context.place_floated_box(0, float_size, 0.0, [0.0, 5.0], FloatDirection::Left, Clear::None);
+    for (insets, x, width) in [([0.0, 5.0], 15.0, 80.0), ([0.0, 0.0], 15.0, 85.0), ([80.0, -30.0], 80.0, 50.0)] {
+        let slot = context.find_content_slot(0.0, insets, Clear::None, None);
+        assert_eq!((slot.x, slot.width), (x, width), "{insets:?}");
     }
 }

@@ -95,18 +95,15 @@ pub enum AlignContentKeyword {
 }
 
 impl AlignContentKeyword {
-    /// Returns the reversed keyword for RTL (right-to-left) contexts: `Start`↔`End`,
-    /// `FlexStart`↔`FlexEnd`. `Stretch` maps to `End` to preserve the layout
-    /// algorithms' historical handling. `Normal`, `Center` and the distribution keywords
+    /// Returns the keyword for the other end of the axis, for RTL (right-to-left) contexts:
+    /// `Start`↔`End`, `FlexStart` and `FlexEnd` like these. `Stretch` maps to `End` to preserve
+    /// the layout algorithms' historical handling. `Normal`, `Center` and the distribution keywords
     /// (`SpaceBetween`, `SpaceEvenly`, `SpaceAround`) are unaffected because their
     /// visual placement is direction-symmetric.
     pub(crate) fn reversed(self) -> Self {
         match self {
-            Self::Start => Self::End,
-            Self::End => Self::Start,
-            Self::FlexStart => Self::FlexEnd,
-            Self::FlexEnd => Self::FlexStart,
-            Self::Stretch => Self::End,
+            Self::Start | Self::FlexStart | Self::Stretch => Self::End,
+            Self::End | Self::FlexEnd => Self::Start,
             Self::Normal | Self::Center | Self::SpaceBetween | Self::SpaceEvenly | Self::SpaceAround => self,
         }
     }
@@ -782,8 +779,8 @@ mod tests {
     fn align_content_keyword_reversed_swaps_start_end() {
         assert_eq!(AlignContentKeyword::Start.reversed(), AlignContentKeyword::End);
         assert_eq!(AlignContentKeyword::End.reversed(), AlignContentKeyword::Start);
-        assert_eq!(AlignContentKeyword::FlexStart.reversed(), AlignContentKeyword::FlexEnd);
-        assert_eq!(AlignContentKeyword::FlexEnd.reversed(), AlignContentKeyword::FlexStart);
+        assert_eq!(AlignContentKeyword::FlexStart.reversed(), AlignContentKeyword::End);
+        assert_eq!(AlignContentKeyword::FlexEnd.reversed(), AlignContentKeyword::Start);
         // Stretch reverses to End — preserves pre-refactor behaviour.
         assert_eq!(AlignContentKeyword::Stretch.reversed(), AlignContentKeyword::End);
         assert_eq!(AlignContentKeyword::Normal.reversed(), AlignContentKeyword::Normal);

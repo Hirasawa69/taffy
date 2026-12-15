@@ -1,5 +1,32 @@
 //! Generic CSS alignment code that is shared between both the Flexbox and CSS Grid algorithms.
 use crate::style::{AlignContent, AlignContentKeyword, AlignItems, AlignItemsKeyword, AlignmentSafety, Overflow};
+use crate::util::sys::{ceil, floor, round};
+
+/// The share of one of `count` sides in `free_space`. Gecko divides it in whole 1/60 px units, the integer division
+/// truncating toward zero, so that what is left for the later sides is larger
+/// (`MainAxisPositionTracker::ResolveAutoMarginsInMainAxis`)
+#[inline]
+pub(crate) fn whole_unit_share(free_space: f32, count: usize) -> f32 {
+    if count == 1 {
+        return free_space;
+    }
+    let units = round(free_space * 60.0) / count as f32;
+    let units = if units < 0.0 { ceil(units) } else { floor(units) };
+    units / 60.0
+}
+
+/// The part of `free_space` to the left of (or above) a centred box. The start side gets the truncated half and the
+/// end side the rest (`ReflowInput::CalculateBlockSideMargins`, `ReflowInput::ComputeAbsPos{Inline,Block}AutoMargin`);
+/// `reversed` says that the axis starts at the right (or the bottom).
+#[inline]
+pub(crate) fn centered_offset(free_space: f32, reversed: bool) -> f32 {
+    let start_half = whole_unit_share(free_space, 2);
+    if reversed {
+        free_space - start_half
+    } else {
+        start_half
+    }
+}
 
 /// The first baseline of a child box (measured from the top of its border box, like [`crate::Baselines`]) as used
 /// for baseline alignment and for determining its container's baseline, given the baseline it reported, its
@@ -109,7 +136,7 @@ pub(crate) fn compute_alignment_offset(
                     free_space
                 }
             }
-            AlignContentKeyword::Center => free_space / 2.0,
+            AlignContentKeyword::Center => centered_offset(free_space, layout_is_flex_reversed),
             AlignContentKeyword::Normal | AlignContentKeyword::Stretch => 0.0,
             AlignContentKeyword::SpaceBetween => 0.0,
             AlignContentKeyword::SpaceAround => {

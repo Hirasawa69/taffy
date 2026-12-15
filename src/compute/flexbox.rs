@@ -1,6 +1,6 @@
 //! Computes the [flexbox](https://css-tricks.com/snippets/css/a-guide-to-flexbox/) layout algorithm on [`TaffyTree`](crate::TaffyTree) according to the [spec](https://www.w3.org/TR/css-flexbox-1/)
 use crate::compute::common::alignment::{
-    child_first_baseline, compute_alignment_offset, resolve_self_alignment_safety,
+    centered_offset, child_first_baseline, compute_alignment_offset, resolve_self_alignment_safety, whole_unit_share,
 };
 use crate::geometry::{Line, Point, Rect, Size};
 use crate::style::{
@@ -2264,22 +2264,23 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
         }
 
         if free_space > 0.0 && num_auto_margins > 0 {
-            let margin = free_space / num_auto_margins as f32;
-
+            let main_is_rtl = constants.is_row && constants.layout_direction.is_rtl();
             for child in line.items.iter_mut() {
-                if child.margin_is_auto.main_start(constants.dir) {
-                    if constants.is_row {
-                        child.margin.left = margin;
-                    } else {
-                        child.margin.top = margin;
-                    }
+                let is_auto = child.margin_is_auto;
+                let margin = &mut child.margin;
+                let mut sides = if constants.is_row {
+                    [(is_auto.left, &mut margin.left), (is_auto.right, &mut margin.right)]
+                } else {
+                    [(is_auto.top, &mut margin.top), (is_auto.bottom, &mut margin.bottom)]
+                };
+                // The shares are given out from the main-start side
+                if constants.dir.is_reverse() ^ main_is_rtl {
+                    sides.reverse();
                 }
-                if child.margin_is_auto.main_end(constants.dir) {
-                    if constants.is_row {
-                        child.margin.right = margin;
-                    } else {
-                        child.margin.bottom = margin;
-                    }
+                for (_, side) in sides.into_iter().filter(|(is_auto, _)| *is_auto) {
+                    *side = whole_unit_share(free_space, num_auto_margins);
+                    free_space -= *side;
+                    num_auto_margins -= 1;
                 }
             }
 
@@ -2319,6 +2320,7 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
 ///     Set the opposite margin so that the outer cross size of the item equals the cross size of its flex line.
 #[inline]
 fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &AlgoConstants) {
+    let reversed = constants.is_wrap_reverse ^ (constants.is_column && constants.layout_direction.is_rtl());
     for line in flex_lines {
         let line_cross_size = line.cross_size;
         let max_baseline: f32 = line.items.iter_mut().map(|child| child.baseline).fold(0.0, |acc, x| acc.max(x));
@@ -2333,12 +2335,12 @@ fn resolve_cross_axis_auto_margins(flex_lines: &mut [FlexLine], constants: &Algo
             let free_space = line_cross_size - child.outer_target_size.cross(constants.dir);
 
             if child.margin_is_auto.cross_start(constants.dir) && child.margin_is_auto.cross_end(constants.dir) {
+                let before = centered_offset(free_space, reversed);
+                let after = free_space - before;
                 if constants.is_row {
-                    child.margin.top = free_space / 2.0;
-                    child.margin.bottom = free_space / 2.0;
+                    (child.margin.top, child.margin.bottom) = (before, after);
                 } else {
-                    child.margin.left = free_space / 2.0;
-                    child.margin.right = free_space / 2.0;
+                    (child.margin.left, child.margin.right) = (before, after);
                 }
             } else if child.margin_is_auto.cross_start(constants.dir) {
                 if constants.is_row {
@@ -2421,7 +2423,7 @@ fn align_flex_items_along_cross_axis(
                 free_space
             }
         }
-        AlignItemsKeyword::Center => free_space / 2.0,
+        AlignItemsKeyword::Center => centered_offset(free_space, constants.is_wrap_reverse ^ cross_axis_should_reverse),
         AlignItemsKeyword::Baseline => {
             if constants.is_row {
                 if constants.is_wrap_reverse {
@@ -2866,7 +2868,7 @@ fn collect_oof_candidates(
             | (AlignContentKeyword::SpaceBetween, true) => AxisStaticEdge::End,
             (AlignContentKeyword::SpaceEvenly, _)
             | (AlignContentKeyword::SpaceAround, _)
-            | (AlignContentKeyword::Center, _) => AxisStaticEdge::Center,
+            | (AlignContentKeyword::Center, _) => AxisStaticEdge::Center { reversed: main_is_rtl },
         };
 
         // Cross-axis static position (align-self).
@@ -2895,7 +2897,7 @@ fn collect_oof_candidates(
                 | (AlignItemsKeyword::FlexEnd, true) => AxisStaticEdge::Start,
                 (AlignItemsKeyword::Stretch | AlignItemsKeyword::FlexStart, true)
                 | (AlignItemsKeyword::FlexEnd, false) => AxisStaticEdge::End,
-                (AlignItemsKeyword::Center, _) => AxisStaticEdge::Center,
+                (AlignItemsKeyword::Center, _) => AxisStaticEdge::Center { reversed: cross_is_rtl },
                 // Normal is resolved to Stretch, and SelfStart/SelfEnd are resolved to Start/End
                 // against the item's own direction where `align_self` is read above.
                 (AlignItemsKeyword::Normal | AlignItemsKeyword::SelfStart | AlignItemsKeyword::SelfEnd, _) => {

@@ -313,7 +313,9 @@ impl BlockContext<'_> {
     }
 }
 
-use super::common::alignment::{apply_alignment_fallback, child_first_baseline, compute_alignment_offset};
+use super::common::alignment::{
+    apply_alignment_fallback, centered_offset, child_first_baseline, compute_alignment_offset,
+};
 #[cfg(feature = "content_size")]
 use super::common::scrollable_overflow::compute_scrollable_overflow_contribution;
 use super::common::sizing_keyword::{resolve_sizing_keyword, SizingKeywordResolution};
@@ -400,6 +402,16 @@ struct BlockItem {
     /// Out-of-flow candidates bubbled out of this (in-flow) item's subtree. Anchors are relative
     /// to the item's border box until they are translated at merge time.
     oof_candidates: OofCandidates,
+}
+
+/// The distance of an in-flow block from the left of the `free_x_space` around it, which its container's
+/// legacy `text-align` distributes, else leaves at its end side
+fn legacy_alignment_offset(text_align: TextAlign, direction: Direction, free_x_space: f32) -> f32 {
+    match (text_align, direction) {
+        (TextAlign::LegacyLeft, _) | (TextAlign::Auto, Direction::Ltr) => 0.0,
+        (TextAlign::LegacyRight, _) | (TextAlign::Auto, Direction::Rtl) => free_x_space,
+        (TextAlign::LegacyCenter, _) => centered_offset(free_x_space, direction.is_rtl()),
+    }
 }
 
 /// Computes the layout of [`LayoutPartialTree`] according to the block layout algorithm
@@ -1497,8 +1509,20 @@ fn perform_final_layout_on_in_flow_children(
                 // measure function rather than stretch-sized)
                 let width = known_dimensions.width.unwrap_or(stretch_width).max(item.padding_border_sum.width);
 
-                // TODO: account for auto margins
-                let inset_left = item_non_auto_margin.left + content_box_inset.left;
+                // The child's floats share the Block Formatting Context, so its insets are those of its
+                // final position: auto margins, `direction` and legacy `text-align` count.
+                let free_x_space = container_inner_width - item_non_auto_x_margin_sum - width;
+                let alignment_offset = match (item_margin.left.is_none(), item_margin.right.is_none()) {
+                    _ if free_x_space <= 0.0 || non_stretch_justify_self.is_some() => match direction {
+                        Direction::Ltr => 0.0,
+                        Direction::Rtl => free_x_space,
+                    },
+                    (true, true) => legacy_alignment_offset(TextAlign::LegacyCenter, direction, free_x_space),
+                    (true, false) => free_x_space,
+                    (false, true) => 0.0,
+                    (false, false) => legacy_alignment_offset(text_align, direction, free_x_space),
+                };
+                let inset_left = item_non_auto_margin.left + content_box_inset.left + alignment_offset;
                 let inset_right = container_outer_width - width - inset_left;
                 let insets = [inset_left, inset_right];
 
@@ -1537,17 +1561,15 @@ fn perform_final_layout_on_in_flow_children(
             // Note: Vertical auto-margins for relatively positioned block items simply resolve to 0.
             // See: https://www.w3.org/TR/CSS21/visudet.html#abs-non-replaced-width
             let free_x_space = f32_max(0.0, stretch_width - final_size.width);
-            let x_axis_auto_margin_size = {
-                let auto_margin_count = item_margin.left.is_none() as u8 + item_margin.right.is_none() as u8;
-                if auto_margin_count > 0 {
-                    free_x_space / auto_margin_count as f32
-                } else {
-                    0.0
-                }
+            let (auto_margin_left, auto_margin_right) = if item_margin.left.is_none() && item_margin.right.is_none() {
+                let left = centered_offset(free_x_space, direction.is_rtl());
+                (left, free_x_space - left)
+            } else {
+                (free_x_space, free_x_space)
             };
-            let resolved_margin = Rect {
-                left: item_margin.left.unwrap_or(x_axis_auto_margin_size),
-                right: item_margin.right.unwrap_or(x_axis_auto_margin_size),
+            let mut resolved_margin = Rect {
+                left: item_margin.left.unwrap_or(auto_margin_left),
+                right: item_margin.right.unwrap_or(auto_margin_right),
                 top: item_margin.top.unwrap_or(0.0),
                 bottom: item_margin.bottom.unwrap_or(0.0),
             };
@@ -1704,27 +1726,31 @@ fn perform_final_layout_on_in_flow_children(
                     _ => Some(false),
                 };
                 let offset = match align_to_end {
-                    None => free_x_space / 2.0,
+                    None => centered_offset(free_x_space, direction.is_rtl()),
                     Some(end) if end != direction.is_rtl() => free_x_space,
                     Some(_) => 0.0,
                 };
                 location.x = container_start + resolved_margin.left + inset_offset.x + offset;
-            } else if non_stretch_justify_self.is_none() && item_outer_width < container_inner_width {
+            } else if non_stretch_justify_self.is_none() && !has_auto_x_margin {
+                // A box placed next to a float aligns within the space that the floats and its margins leave over.
+                #[cfg(feature = "float_layout")]
+                let free_x_space = if item_avoids_floats {
+                    stretch_width - item_layout.size.width
+                } else {
+                    container_inner_width - item_outer_width
+                };
+                #[cfg(not(feature = "float_layout"))]
                 let free_x_space = container_inner_width - item_outer_width;
-                match (text_align, direction) {
-                    (TextAlign::Auto, _) => {
-                        // Do nothing
-                    }
-                    (TextAlign::LegacyLeft, Direction::Ltr) => {
-                        // Do nothing. Left aligned by default.
-                    }
-                    (TextAlign::LegacyLeft, Direction::Rtl) => location.x -= free_x_space,
-                    (TextAlign::LegacyRight, Direction::Ltr) => location.x += free_x_space,
-                    (TextAlign::LegacyRight, Direction::Rtl) => {
-                        // Do nothing. Right aligned by default.
-                    }
-                    (TextAlign::LegacyCenter, Direction::Ltr) => location.x += free_x_space / 2.0,
-                    (TextAlign::LegacyCenter, Direction::Rtl) => location.x -= free_x_space / 2.0,
+                if free_x_space > 0.0 {
+                    let default_offset = match direction {
+                        Direction::Ltr => 0.0,
+                        Direction::Rtl => free_x_space,
+                    };
+                    let offset = legacy_alignment_offset(text_align, direction, free_x_space);
+                    location.x += offset - default_offset;
+                    // The used margins of an over-constrained box hold the free space too (CSS2.2 10.3.3)
+                    resolved_margin.left += offset;
+                    resolved_margin.right += free_x_space - offset;
                 }
             }
 
@@ -1735,24 +1761,6 @@ fn perform_final_layout_on_in_flow_children(
                     child_first_baseline(item_layout.baselines.first, item_layout.size.height, item.overflow.y);
                 first_baseline = child_baseline.map(|baseline| location.y - inset_offset.y + baseline);
             }
-
-            // Used auto margins include float-avoidance offsets, unlike the alignment margins above.
-            #[cfg(feature = "float_layout")]
-            let resolved_margin = {
-                let mut margin = resolved_margin;
-                if item_avoids_floats {
-                    if item_margin.left.is_none() {
-                        margin.left += float_avoiding_position.x - resolved_content_box_inset.left;
-                    }
-                    if item_margin.right.is_none() {
-                        margin.right += container_outer_width
-                            - resolved_content_box_inset.right
-                            - float_avoiding_position.x
-                            - float_avoiding_width;
-                    }
-                }
-                margin
-            };
 
             // Defer `set_unrounded_layout` to the post-loop pass in `compute_inner` so that
             // `align-content` can shift `location.y` before the layout is committed to the tree.

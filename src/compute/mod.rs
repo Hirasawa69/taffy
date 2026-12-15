@@ -61,6 +61,7 @@ use crate::tree::{
     LayoutPartialTreeExt, NodeId, OofCandidate, OofCandidates, RequestedAxis, RoundTree, RunMode, SizingMode,
 };
 use crate::util::debug::{debug_log, debug_log_node, debug_pop_node, debug_push_node};
+use crate::util::sys::f32_max;
 use crate::util::sys::{round, Vec};
 use crate::util::ResolveOrZero;
 use crate::{CacheTree, MaybeMath, MaybeResolve};
@@ -243,7 +244,8 @@ fn compute_in_flow_root_layout(
             });
 
             // Block nodes automatically stretch fit their width to fit available space if available space is definite
-            let available_space_based_size = Size { width: root_available_space.width.into_option(), height: None };
+            let available_space_based_size =
+                Size { width: root_available_space.width.into_option(), height: None }.maybe_clamp(min_size, max_size);
 
             let styled_based_known_dimensions = known_dimensions
                 .or(min_max_definite_size)
@@ -274,13 +276,28 @@ fn compute_in_flow_root_layout(
         style.padding().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
     let border =
         style.border().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
-    let margin =
-        style.margin().resolve_or_zero(available_space.width.into_option(), |val, basis| tree.calc(val, basis));
+    let is_rtl = style.direction().is_rtl();
+    let specified_margin = style.margin().map(|margin| {
+        margin.resolve_to_option(available_space.width.into_option().unwrap_or(0.0), |val, basis| tree.calc(val, basis))
+    });
+    let mut margin = specified_margin.map(|margin| margin.unwrap_or(0.0));
+    // The `auto` margins of a root in normal flow share the width its box leaves of the initial containing block
+    if let Some(available_width) = available_space.width.into_option() {
+        let free_x_space = f32_max(available_width - output.size.width - margin.horizontal_axis_sum(), 0.0);
+        match (specified_margin.left, specified_margin.right) {
+            (None, None) => {
+                margin.left = common::alignment::centered_offset(free_x_space, is_rtl);
+                margin.right = free_x_space - margin.left;
+            }
+            (None, Some(_)) => margin.left = free_x_space,
+            (Some(_), None) => margin.right = free_x_space,
+            (Some(_), Some(_)) => {}
+        }
+    }
     let scrollbar_size = Size {
         width: if style.overflow().y == Overflow::Scroll { style.scrollbar_width() } else { 0.0 },
         height: if style.overflow().x == Overflow::Scroll { style.scrollbar_width() } else { 0.0 },
     };
-    let is_rtl = style.direction().is_rtl();
 
     // The root's margin box is placed at the origin of the initial containing block
     let mut location = Point {
@@ -317,7 +334,6 @@ fn compute_in_flow_root_layout(
         scrollbar_size,
         padding,
         border,
-        // TODO: support auto margins for root node?
         margin,
     };
     tree.set_unrounded_layout(root, &layout);

@@ -641,8 +641,13 @@ impl FloatContext {
         let segment = self.segments.get(start_idx);
         match segment {
             Some(segment) => {
-                let inset_left = segment.insets[0].max(containing_block_insets[0]);
-                let inset_right = segment.insets[1].max(containing_block_insets[1]);
+                // Only a side with a float limits the content: the containing block may stick out of the
+                // Block Formatting Context on the other
+                let inset = |slot: usize| match segment.has_float[slot] {
+                    true => segment.insets[slot].max(containing_block_insets[slot]),
+                    false => containing_block_insets[slot],
+                };
+                let (inset_left, inset_right) = (inset(0), inset(1));
                 ContentSlot {
                     segment_id: Some(start_idx),
                     x: inset_left,

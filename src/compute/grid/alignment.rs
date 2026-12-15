@@ -1,7 +1,8 @@
 //! Alignment of tracks and final positioning of items
 use super::types::GridTrack;
 use crate::compute::common::alignment::{
-    apply_alignment_fallback, child_first_baseline, compute_alignment_offset, resolve_self_alignment_safety,
+    apply_alignment_fallback, centered_offset, child_first_baseline, compute_alignment_offset,
+    resolve_self_alignment_safety,
 };
 use crate::geometry::{InBothAbsAxis, Line, Point, Rect, Size};
 use crate::style::{
@@ -36,9 +37,8 @@ pub(super) fn align_tracks(
     let num_tracks = tracks.iter().skip(1).step_by(2).filter(|track| !track.is_collapsed).count();
 
     // Grid layout treats gaps as full tracks rather than applying them at alignment so we
-    // simply pass zero here. Grid layout is never reversed.
+    // simply pass zero here.
     let gap = 0.0;
-    let layout_is_reversed = false;
     let track_alignment = apply_alignment_fallback(free_space, num_tracks, track_alignment_style);
     let track_alignment = if axis_is_reversed { track_alignment.reversed() } else { track_alignment };
 
@@ -46,7 +46,7 @@ pub(super) fn align_tracks(
     // grid's lines should still be aligned within the container (e.g. at the inline-start edge
     // for RTL), so apply the offset to the origin instead.
     let empty_grid_offset = if num_tracks == 0 {
-        compute_alignment_offset(free_space, num_tracks, gap, track_alignment, layout_is_reversed, true)
+        compute_alignment_offset(free_space, num_tracks, gap, track_alignment, axis_is_reversed, true)
     } else {
         0.0
     };
@@ -64,7 +64,7 @@ pub(super) fn align_tracks(
         let is_first = is_non_collapsed_track && !seen_non_collapsed_track;
 
         let offset = if is_non_collapsed_track {
-            compute_alignment_offset(free_space, num_tracks, gap, track_alignment, layout_is_reversed, is_first)
+            compute_alignment_offset(free_space, num_tracks, gap, track_alignment, axis_is_reversed, is_first)
         } else {
             0.0
         };
@@ -472,11 +472,16 @@ pub(super) fn align_item_within_area(
     let free_space = f32_max(grid_area_size - resolved_size - non_auto_margin.sum(), 0.0);
 
     // Expand auto margins to fill available space
-    let auto_margin_count = margin.start.is_none() as u8 + margin.end.is_none() as u8;
-    let auto_margin_size = if auto_margin_count > 0 { free_space / auto_margin_count as f32 } else { 0.0 };
+    let auto_margin = match (margin.start, margin.end) {
+        (None, None) => {
+            let start = centered_offset(free_space, direction.is_rtl());
+            Line { start, end: free_space - start }
+        }
+        _ => Line { start: free_space, end: free_space },
+    };
     let resolved_margin = Line {
-        start: margin.start.unwrap_or(auto_margin_size) + baseline_shim,
-        end: margin.end.unwrap_or(auto_margin_size),
+        start: margin.start.unwrap_or(auto_margin.start) + baseline_shim,
+        end: margin.end.unwrap_or(auto_margin.end),
     };
 
     let overflows = resolved_size + non_auto_margin.sum() > grid_area_size;
@@ -503,7 +508,8 @@ pub(super) fn align_item_within_area(
             }
         }
         AlignItemsKeyword::Center => {
-            (grid_area_size - resolved_size + resolved_margin.start - resolved_margin.end) / 2.0
+            let free_space = grid_area_size - resolved_size - resolved_margin.start - resolved_margin.end;
+            resolved_margin.start + centered_offset(free_space, direction.is_rtl())
         }
         // Normal is resolved, and SelfStart/SelfEnd are resolved to Start/End against
         // the item's own direction, in `align_and_position_item`.
