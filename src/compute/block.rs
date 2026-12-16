@@ -717,7 +717,8 @@ fn compute_inner(
     // Root BFCs contain floats
     #[cfg(feature = "float_layout")]
     if block_ctx.is_bfc_root() || establishes_new_bfc {
-        intrinsic_outer_height = intrinsic_outer_height.max(block_ctx.floated_content_height_contribution());
+        intrinsic_outer_height =
+            intrinsic_outer_height.max(block_ctx.floated_content_height_contribution() + content_box_inset.bottom);
     }
 
     let container_outer_height = known_dimensions

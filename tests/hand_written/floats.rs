@@ -380,3 +380,23 @@ fn content_slot_is_limited_only_at_the_side_of_the_float() {
         assert_eq!((slot.x, slot.width), (x, width), "{insets:?}");
     }
 }
+
+/// The floats a block formatting context contains end at its content edge: its bottom padding and
+/// border come after them
+#[test]
+fn formatting_context_pads_below_its_floats() {
+    // In-flow height, float height, and the height of the box
+    for (in_flow, floated, height) in [(0.0, 40.0, 60.0), (10.0, 40.0, 60.0), (50.0, 40.0, 70.0), (0.0, 0.0, 20.0)] {
+        let mut taffy = new_test_tree();
+        let float = taffy.new_leaf(float_block(30.0, floated, Float::Left)).unwrap();
+        let block = taffy.new_leaf(float_block(30.0, in_flow, Float::None)).unwrap();
+        let style = Style {
+            padding: Rect { left: zero(), right: zero(), top: length(8.0), bottom: length(7.0) },
+            border: Rect { left: zero(), right: zero(), top: length(2.0), bottom: length(3.0) },
+            ..root_style(200.0)
+        };
+        let root = taffy.new_with_children(style, &[float, block]).unwrap();
+        taffy.compute_layout(root, Size::MAX_CONTENT).unwrap();
+        assert_eq!(taffy.layout(root).unwrap().size.height, height, "in flow {in_flow}, floated {floated}");
+    }
+}
