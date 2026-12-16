@@ -306,3 +306,32 @@ fn flex_safe_align_content_falls_back_to_start_on_multiline_overflow() {
     // to start: first line at y == 0.
     assert_eq!(taffy.layout(child_a).unwrap().location.y, 0.0);
 }
+
+/// Like Gecko, `stretch` and the main axis `space-between` fall back to plain `flex-start`: what overflows a
+/// reversed axis does so at its start. The other distributed values are safe.
+#[cfg(feature = "flexbox")]
+#[test]
+fn flex_distributed_alignment_of_overflowing_reversed_axes() {
+    let locations = |style: Style| {
+        let mut taffy = new_test_tree();
+        let item = Style { size: Size::from_lengths(60.0, 60.0), flex_shrink: 0.0, ..Default::default() };
+        let items = [taffy.new_leaf(item.clone()).unwrap(), taffy.new_leaf(item).unwrap()];
+        let size = Size::from_lengths(100.0, 100.0);
+        let root = taffy.new_with_children(Style { display: Display::Flex, size, ..style }, &items).unwrap();
+        taffy.compute_layout(root, Size::MAX_CONTENT).unwrap();
+        items.map(|item| taffy.layout(item).unwrap().location)
+    };
+    for (content, main, cross) in [
+        (AlignContent::STRETCH, [40.0, -20.0], [40.0, -20.0]),
+        (AlignContent::SPACE_BETWEEN, [40.0, -20.0], [60.0, 0.0]),
+        (AlignContent::SPACE_AROUND, [60.0, 0.0], [60.0, 0.0]),
+        (AlignContent::SPACE_EVENLY, [60.0, 0.0], [60.0, 0.0]),
+    ] {
+        let flex_direction = FlexDirection::RowReverse;
+        let row = locations(Style { flex_direction, justify_content: content, ..Default::default() });
+        assert_eq!(row.map(|at| at.x), main, "{content:?}");
+        let flex_wrap = FlexWrap::WrapReverse;
+        let lines = locations(Style { flex_wrap, align_content: content, ..Default::default() });
+        assert_eq!(lines.map(|at| at.y), cross, "{content:?}");
+    }
+}

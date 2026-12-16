@@ -85,11 +85,13 @@ pub(crate) fn apply_alignment_fallback(
 
     // 1. If there is only a single item being aligned or the items overflow the container, the
     //    distributed alignment keywords (`stretch`, `space-*`) fall back to a positional keyword
-    //    and gain implicit `safe` semantics so step 2 can flip them to `Start` on overflow.
+    //    and `space-*` gain implicit `safe` semantics so step 2 can flip them to `Start` on overflow.
     //    https://www.w3.org/TR/css-align-3/#distribution-values
     if num_items <= 1 || free_space <= 0.0 {
         (keyword, is_safe) = match keyword {
-            AlignContentKeyword::Stretch | AlignContentKeyword::SpaceBetween => (AlignContentKeyword::FlexStart, true),
+            // `stretch` falls back to plain `flex-start`, so reversed flex lines overflow at the start.
+            AlignContentKeyword::Stretch => (AlignContentKeyword::FlexStart, false),
+            AlignContentKeyword::SpaceBetween => (AlignContentKeyword::FlexStart, true),
             AlignContentKeyword::SpaceAround | AlignContentKeyword::SpaceEvenly => (AlignContentKeyword::Center, true),
             other => (other, is_safe),
         };

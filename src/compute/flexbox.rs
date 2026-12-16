@@ -2291,7 +2291,12 @@ fn distribute_remaining_free_space(flex_lines: &mut [FlexLine], constants: &Algo
         let num_items = line.items.len();
         let layout_reverse = constants.dir.is_reverse();
         let gap = constants.gap.main(constants.dir);
-        let justify_content_mode = apply_alignment_fallback(free_space, num_items, constants.justify_content);
+        // Like Gecko, `space-between` falls back to `flex-start` without `safe`, which would clip what
+        // overflows a reversed main axis (https://github.com/w3c/csswg-drafts/issues/11937).
+        let justify_content_mode = match constants.justify_content.keyword {
+            AlignContentKeyword::SpaceBetween if free_space <= 0.0 => AlignContentKeyword::FlexStart,
+            _ => apply_alignment_fallback(free_space, num_items, constants.justify_content),
+        };
 
         let justify_item = |(i, child): (usize, &mut FlexItem)| {
             child.offset_main =
