@@ -352,14 +352,6 @@ impl Cache {
         ClearState::Cleared
     }
 
-    /// Drop the measured sizes, of a node whose measuring does more than its size says
-    #[cfg(all(feature = "taffy_tree", feature = "float_layout"))]
-    pub(crate) fn forget_measured(&mut self) {
-        self.measure_entries.fill_with(|| None);
-        self.recently_used_entries = 0;
-        self.next_measure_entry = 0;
-    }
-
     /// Returns true if all cache entries are None, else false
     pub fn is_empty(&self) -> bool {
         self.final_layout_entry.is_none() && !self.measure_entries.iter().any(|entry| entry.is_some())

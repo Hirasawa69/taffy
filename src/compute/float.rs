@@ -28,12 +28,14 @@
 
 use core::ops::Range;
 
-use crate::{debug::debug_log, sys::Vec, AvailableSpace, Clear, Direction, FloatDirection, Point, Size};
+use crate::{debug::debug_log, sys::Vec, AvailableSpace, Clear, FloatDirection, Point, Size};
 
 /// Tolerance used when checking whether a box fits in a horizontal space, to absorb `f32`
 /// rounding errors (e.g. percentage widths and margins that sum to exactly 100% may otherwise
-/// exceed the container width and spuriously wrap)
-pub(crate) const FIT_TOLERANCE: f32 = 0.001;
+/// exceed the container width and spuriously wrap). It is just less than half of the 1/60 px that Gecko
+/// rounds to, so that what percentages exceed by after their rounding to some decimals does not count
+/// either.
+pub(crate) const FIT_TOLERANCE: f32 = 0.0083;
 
 /// An empty "slot" that avoids floats that is suitable for non-floated content
 /// to be laid out into
@@ -51,27 +53,20 @@ pub struct ContentSlot {
     pub height: f32,
 }
 
-/// An empty "slot" that avoids floats that is suitable for a box that establishes
-/// an independent formatting context (and therefore must not overlap floats) to be
-/// laid out into. Unlike [`ContentSlot`], this accounts for the box's own margins,
-/// which are resolved against the containing block's edges (not float edges) and
-/// may therefore overlap floats.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct BfcSlot {
-    /// The id of the segment that the slot starts in
-    pub segment_id: Option<usize>,
-    /// The x position of the start of the slot (border box edge)
-    pub x: f32,
-    /// The y position of the start of the slot
-    pub y: f32,
-    /// The space available for the box's border box: the space between float edges
-    /// and the margin-inset containing block edges. The box fits in the slot if its
-    /// border box width does not exceed this.
-    pub border_width: f32,
-    /// The width that an auto width resolves to (before applying min/max constraints and
-    /// the negative-margin lower bound). This differs from `border_width` in that the
-    /// trailing margin is subtracted (except for any part of it that overlaps a float).
-    pub stretch_width: f32,
+/// What floats leave of a containing block's width over some height
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FloatBand {
+    /// How far floats reach into the containing block from its left (slot 0) and right (slot 1) edge
+    pub insets: [f32; 2],
+    /// The bottom of the band at the top of that height, in which the floats beside it are the same
+    pub bottom: f32,
+}
+
+impl FloatBand {
+    /// Whether a float reaches into the containing block
+    pub fn has_floats(&self) -> bool {
+        self.insets != [0.0, 0.0]
+    }
 }
 
 /// A floated box
@@ -97,9 +92,8 @@ struct Segment {
     y: Range<f32>,
     /// Left inset in slot 0. Right inset in slot 1.
     insets: [f32; 2],
-    /// Whether a float actually occupies the left (slot 0) / right (slot 1) inset.
-    /// The insets of a segment created for a float are seeded with the float's containing
-    /// block insets on both sides, so a non-zero inset alone does not imply a float.
+    /// Whether a float actually occupies the left (slot 0) / right (slot 1) inset, which may be zero then
+    /// too.
     has_float: [bool; 2],
 }
 
@@ -129,6 +123,9 @@ impl Segment {
 ///     side (CSS2 §9.5.1 rule 7: a float may only stick out of its containing block if it
 ///     is already as far towards its float direction as possible).
 ///
+/// A float without a width fits anywhere, as what floats leave of a band is never less than nothing
+/// (`nsFloatManager::GetFlowArea`).
+///
 /// Note that a float which is not constrained by other floats *may* overflow its
 /// containing block's trail edge (rules 1 and 7).
 fn float_fits_horizontally(
@@ -145,7 +142,7 @@ fn float_fits_horizontally(
         float_insets[trail] == 0.0 || x_inset + width <= bfc_width - float_insets[trail] + FIT_TOLERANCE;
     let fits_containing_block =
         float_insets[lead] == 0.0 || x_inset + width <= bfc_width - cb_insets[trail] + FIT_TOLERANCE;
-    fits_opposite_floats && fits_containing_block
+    width <= 0.0 || fits_opposite_floats && fits_containing_block
 }
 
 /// Helper type for placing a single floated box
@@ -181,8 +178,12 @@ impl FloatFitter {
     /// The inset from the edge of the BFC (on the side the box is floated towards) that the
     /// box would be placed at given the currently accounted for insets
     fn placed_inset(&self, direction: FloatDirection) -> f32 {
-        let lead = direction as usize;
-        self.float_insets[lead].max(self.cb_insets[lead])
+        let inset = |slot: usize| self.float_insets[slot].max(self.cb_insets[slot]);
+        match direction {
+            FloatDirection::Left => inset(0),
+            // Where the floats leave nothing, what they leave is at the left ones
+            FloatDirection::Right => inset(1).min(self.bfc_width - inset(0)),
+        }
     }
 
     /// Given the currently accounted for insets, check whether there is an x position
@@ -212,8 +213,6 @@ pub struct FloatContext {
     /// The available space constraint that applies to the root Block Formatting Context
     /// for which this `FloatContext` manages floats.
     available_width: f32,
-    /// Whether the float context contains any floats
-    has_floats: bool,
     /// A list of left-floated boxes within the context
     left_floats: Vec<PlacedFloatedBox>,
     /// A list of right-floated boxes within the context
@@ -236,11 +235,26 @@ pub struct FloatContext {
     // right_float_high_water_mark: usize,
 }
 
+/// What the floats placed after it was taken change in a [`FloatContext`]
+pub(crate) struct FloatSnapshot {
+    /// The number of floats on each side
+    floats: [usize; 2],
+    /// The first segment that a later float may be in
+    first_segment: usize,
+    /// The segments from that one on
+    segments: Vec<Segment>,
+    /// See [`FloatContext::last_placed_floats`]
+    last_placed_floats: [Range<usize>; 2],
+    /// See [`FloatContext::clear_bottoms`]
+    clear_bottoms: [Option<f32>; 2],
+    /// See [`FloatContext::float_ceiling`]
+    float_ceiling: Option<f32>,
+}
+
 impl Default for FloatContext {
     fn default() -> Self {
         Self {
             available_width: 0.0,
-            has_floats: false,
             left_floats: Vec::new(),
             right_floats: Vec::new(),
             segments: Vec::new(),
@@ -260,13 +274,38 @@ impl FloatContext {
     /// Whether the float context contains any floats
     #[inline(always)]
     pub fn has_floats(&self) -> bool {
-        self.has_floats
+        self.clear_bottoms != [None, None]
     }
 
     /// Whether the float context contains any floats that extend to or below min_y
     #[inline(always)]
     pub fn has_active_floats(&self, min_y: f32) -> bool {
-        self.has_floats && self.segments.last().is_some_and(|seg| seg.y.end > min_y)
+        self.clear_bottoms.iter().flatten().any(|&bottom| bottom > min_y)
+    }
+
+    /// The state to go back to with [`Self::restore`]. It is no larger than the floats beside and below the
+    /// last one placed, as no later one goes above that.
+    pub(crate) fn snapshot(&self) -> FloatSnapshot {
+        let first_segment = self.last_placed_floats[0].start.max(self.last_placed_floats[1].start);
+        FloatSnapshot {
+            floats: [self.left_floats.len(), self.right_floats.len()],
+            first_segment,
+            segments: self.segments[first_segment..].to_vec(),
+            last_placed_floats: self.last_placed_floats.clone(),
+            clear_bottoms: self.clear_bottoms,
+            float_ceiling: self.float_ceiling,
+        }
+    }
+
+    /// Take out the floats placed since `snapshot`
+    pub(crate) fn restore(&mut self, snapshot: FloatSnapshot) {
+        self.left_floats.truncate(snapshot.floats[0]);
+        self.right_floats.truncate(snapshot.floats[1]);
+        self.segments.truncate(snapshot.first_segment);
+        self.segments.extend(snapshot.segments);
+        self.last_placed_floats = snapshot.last_placed_floats;
+        self.clear_bottoms = snapshot.clear_bottoms;
+        self.float_ceiling = snapshot.float_ceiling;
     }
 
     /// Set the width of the `FloatContext`
@@ -326,13 +365,11 @@ impl FloatContext {
         direction: FloatDirection,
         clear: Clear,
     ) -> Point<f32> {
-        self.has_floats = true;
-
         let placed_floated_box =
             self.place_floated_box_inner(id, floated_box, min_y, containing_block_insets, direction, clear);
 
         let slot = direction as usize;
-        let bottom = placed_floated_box.y + placed_floated_box.height;
+        let bottom = placed_floated_box.y + placed_floated_box.height.max(0.0);
         self.clear_bottoms[slot] = Some(self.clear_bottoms[slot].map_or(bottom, |b| b.max(bottom)));
         let y = placed_floated_box.y;
         self.float_ceiling = Some(self.float_ceiling.map_or(y, |ceiling| ceiling.max(y)));
@@ -371,20 +408,12 @@ impl FloatContext {
         //      or floated box generated by an element earlier in the source document")
         //    - Respects "clear"
         let float_start = self.last_placed_floats[0].start.max(self.last_placed_floats[1].start);
+        // The ranges are closed-open: the segment at the end of one is the first below its float,
+        // which a float on the other side may go on into.
         let hwm = match clear {
-            Clear::Left => {
-                let left_end = self.last_placed_floats[0].end;
-                float_start.max(left_end + 1)
-            }
-            Clear::Right => {
-                let right_end = self.last_placed_floats[1].end;
-                float_start.max(right_end + 1)
-            }
-            Clear::Both => {
-                let left_end = self.last_placed_floats[0].end;
-                let right_end = self.last_placed_floats[1].end;
-                left_end.max(right_end) + 1
-            }
+            Clear::Left => float_start.max(self.last_placed_floats[0].end),
+            Clear::Right => float_start.max(self.last_placed_floats[1].end),
+            Clear::Both => self.last_placed_floats[0].end.max(self.last_placed_floats[1].end),
             Clear::None => float_start,
         };
 
@@ -468,17 +497,18 @@ impl FloatContext {
             }
         };
 
-        // Short-circuit for zero-height boxes. Zero-width boxes are still recorded in segments:
-        // their edge acts as an obstacle that boxes establishing an independent formatting
-        // context may not be placed to the outside of (e.g. via a negative margin).
-        if floated_box.height == 0.0 {
-            // TODO: need to update last_placed_float?
-
+        // An empty box limits nothing that follows it (Gecko's `GetFlowArea` passes over empty float
+        // areas), so it is not recorded in the segments. It goes below them where it fits beside none.
+        if floated_box.width <= 0.0 || floated_box.height <= 0.0 {
+            let y = match (start, self.segments.last()) {
+                (None, Some(last)) => start_y.max(last.y.end),
+                _ => start_y,
+            };
             return PlacedFloatedBox {
                 id,
                 width: floated_box.width,
                 height: floated_box.height,
-                y: start_y,
+                y,
                 x_inset: placed_inset,
             };
         }
@@ -498,8 +528,8 @@ impl FloatContext {
 
             let start_y = last_y_end.max(start_y);
 
-            let mut insets = containing_block_insets;
-            insets[slot] += floated_box.width;
+            let mut insets = [0.0, 0.0];
+            insets[slot] = containing_block_insets[slot] + floated_box.width;
             let mut has_float = [false; 2];
             has_float[slot] = true;
             self.segments.push(Segment { y: start_y..(start_y + floated_box.height), insets, has_float });
@@ -539,8 +569,7 @@ impl FloatContext {
                 let last_y_end = self.segments[self.segments.len() - 1].y.end;
                 let end_y = start_y + floated_box.height;
                 if end_y > last_y_end {
-                    let insets = containing_block_insets;
-                    self.segments.push(Segment { y: last_y_end..end_y, insets, has_float: [false; 2] });
+                    self.segments.push(Segment { y: last_y_end..end_y, insets: [0.0, 0.0], has_float: [false; 2] });
                 }
                 self.segments.len() - 1
             }
@@ -580,20 +609,6 @@ impl FloatContext {
         PlacedFloatedBox { id, width: floated_box.width, height: floated_box.height, y: start_y, x_inset: placed_inset }
     }
 
-    /// Get the end segment of the last float on side(s) specified by the clear parameter (if any)
-    ///
-    /// Returns `None` if no float has been placed on the relevant side(s)
-    fn cleared_segment(&self, clear: Clear) -> Option<usize> {
-        let left_end = self.last_placed_floats[0].end;
-        let right_end = self.last_placed_floats[1].end;
-        match clear {
-            Clear::Left if left_end > 0 => Some(left_end),
-            Clear::Right if right_end > 0 => Some(right_end),
-            Clear::Both if left_end > 0 || right_end > 0 => Some(left_end.max(right_end)),
-            _ => None,
-        }
-    }
-
     /// Get the bottom of lowest relevant float for the specific clear property
     pub fn cleared_threshold(&self, clear: Clear) -> Option<f32> {
         match clear {
@@ -630,8 +645,7 @@ impl FloatContext {
         let min_y = min_y.max(self.cleared_threshold(clear).unwrap_or(f32::NEG_INFINITY));
 
         // The min starting segment index
-        let at_least = after.map(|idx| idx + 1).unwrap_or(0);
-        let hwm = at_least.max(self.cleared_segment(clear).map(|idx| idx + 1).unwrap_or(0));
+        let hwm = after.map(|idx| idx + 1).unwrap_or(0);
 
         let start_idx = self
             .segments
@@ -666,154 +680,128 @@ impl FloatContext {
         }
     }
 
-    /// Search for a space suitable for laying out a box that establishes an independent
-    /// formatting context (whose border box must not overlap floats).
-    ///
-    /// The box's margins are resolved against the containing block's content edges. When there
-    /// are floats beside the box:
-    ///
-    ///   - The leading margin (in flow direction) positions the border box's leading edge, but
-    ///     may be partially or fully "absorbed" by a float on the leading side (the border edge
-    ///     is the further-in of the float edge and the margin-inset containing block edge), and
-    ///     a negative leading margin does not move the border edge past the float edge. When no
-    ///     float intrudes on the leading side the margin applies as usual, and a negative margin
-    ///     may move the border edge outside the containing block.
-    ///   - The trailing margin is subtracted from the width an auto width resolves to (except
-    ///     for any part of it that overlaps a float on the trailing side). When a float intrudes
-    ///     on the trailing side, the trailing margin does not affect whether a box of a given
-    ///     width fits in the slot: the trailing margin may overflow the containing block edge.
-    ///     When no float intrudes on the trailing side the margin applies as usual, and a
-    ///     negative margin lets the border box extend outside the containing block.
-    ///
-    /// When there are no floats beside the box, its (possibly negative) margins apply as usual.
-    pub fn find_bfc_slot(
-        &self,
-        min_y: f32,
-        containing_block_insets: [f32; 2],
-        margins: [f32; 2],
-        direction: Direction,
-        clear: Clear,
-        after: Option<usize>,
-    ) -> BfcSlot {
-        let margin_insets = [containing_block_insets[0] + margins[0], containing_block_insets[1] + margins[1]];
-        let no_float_width = self.available_width - margin_insets[0] - margin_insets[1];
-        let no_float_slot = BfcSlot {
-            segment_id: None,
-            x: margin_insets[0],
-            y: min_y,
-            border_width: no_float_width,
-            stretch_width: no_float_width,
-        };
-
-        if !self.has_active_floats(min_y) {
-            return no_float_slot;
-        }
-
-        // Clearance clears past the bottom of floats on the relevant side, including
-        // zero-sized floats which occupy no segment
-        let min_y = min_y.max(self.cleared_threshold(clear).unwrap_or(f32::NEG_INFINITY));
-
-        // The min starting segment index
-        let at_least = after.map(|idx| idx + 1).unwrap_or(0);
-        let hwm = at_least.max(self.cleared_segment(clear).map(|idx| idx + 1).unwrap_or(0));
-
-        let start_idx = self
-            .segments
-            .get(hwm..)
-            .and_then(|segments| segments.iter().position(|segment| segment.y.end > min_y).map(|idx| idx + hwm));
-        let start_idx = start_idx.unwrap_or(self.segments.len());
-        match self.segments.get(start_idx) {
-            Some(segment) => {
-                let lead = match direction {
-                    Direction::Ltr => 0,
-                    Direction::Rtl => 1,
-                };
-                let trail = 1 - lead;
-                let has_lead_float = segment.has_float[lead];
-                let has_trail_float = segment.has_float[trail];
-                let mut fit_insets = [0.0; 2];
-                let mut stretch_insets = [0.0; 2];
-                fit_insets[lead] =
-                    if has_lead_float { segment.insets[lead].max(margin_insets[lead]) } else { margin_insets[lead] };
-                stretch_insets[lead] = fit_insets[lead];
-                fit_insets[trail] = if has_trail_float {
-                    segment.insets[trail].max(containing_block_insets[trail])
-                } else {
-                    // A positive trailing margin may overflow the containing block edge (it does
-                    // not affect fit), but a negative one widens the space for the border box
-                    margin_insets[trail].min(containing_block_insets[trail])
-                };
-                stretch_insets[trail] = if has_trail_float {
-                    segment.insets[trail].max(margin_insets[trail])
-                } else {
-                    margin_insets[trail]
-                };
-                BfcSlot {
-                    segment_id: Some(start_idx),
-                    x: fit_insets[0],
-                    y: segment.y.start.max(min_y),
-                    border_width: self.available_width - fit_insets[0] - fit_insets[1],
-                    stretch_width: self.available_width - stretch_insets[0] - stretch_insets[1],
+    /// What the floats leave of the containing block from `y` on, over `height`, else down to where
+    /// the floats beside it change
+    pub(crate) fn float_band(&self, y: f32, height: Option<f32>, containing_block_insets: [f32; 2]) -> FloatBand {
+        let mut band = FloatBand { insets: [0.0, 0.0], bottom: f32::INFINITY };
+        let first = self.segments.partition_point(|segment| segment.y.end <= y + FIT_TOLERANCE);
+        let end = y + height.unwrap_or(0.0) - FIT_TOLERANCE;
+        for (idx, segment) in self.segments[first..].iter().enumerate() {
+            if idx == 0 {
+                band.bottom = segment.y.end;
+            } else if segment.y.start >= end {
+                break;
+            }
+            for slot in 0..2 {
+                let inset = segment.insets[slot] - containing_block_insets[slot];
+                if segment.has_float[slot] && inset > FIT_TOLERANCE {
+                    band.insets[slot] = band.insets[slot].max(inset);
                 }
             }
-            // Below all floats
-            None => BfcSlot {
-                y: self.segments.last().map(|segment| segment.y.end).unwrap_or(min_y).max(min_y),
-                ..no_float_slot
-            },
         }
+        band
     }
 }
 
-/// Context for computing the intrinsic width contribution of a set of floats
+/// Context for computing the intrinsic width contribution of floats and the boxes beside them
 pub struct FloatIntrinsicWidthCalculator {
     /// The available width of the container
     available_width: AvailableSpace,
-    /// The running sums of the widths of adjacent uncleared floats on each side (left, right)
-    side_sums: [f32; 2],
+    /// The floats that a following box may be beside: their widths, sides and `clear`
+    floats: Vec<(f32, FloatDirection, Clear)>,
     /// The running total intrinsic width contribution
     contribution: f32,
-    /// The widest single float (the floats' min-content contribution)
-    widest: f32,
 }
 
 impl FloatIntrinsicWidthCalculator {
     /// Create a new `FloatIntrinsicWidthCalculator`
     pub fn new(available_width: AvailableSpace) -> Self {
-        Self { available_width, side_sums: [0.0; 2], contribution: 0.0, widest: 0.0 }
+        Self { available_width, floats: Vec::new(), contribution: 0.0 }
     }
 
     /// Add a float to the computation
     pub fn add_float(&mut self, width: f32, direction: FloatDirection, clear: Clear) {
-        match self.available_width {
-            // Definite available width means the container is being fit-content sized
-            // (e.g. it is itself a float being shrink-to-fit sized). The floats' max-content
-            // contribution (widths summed) is clamped by the available width in `result`.
-            AvailableSpace::Definite(_) | AvailableSpace::MaxContent => {
-                // A float that clears a side is placed below the floats on that side, so its
-                // width does not accumulate with theirs.
-                if matches!(clear, Clear::Left | Clear::Both) {
-                    self.side_sums[0] = 0.0;
-                }
-                if matches!(clear, Clear::Right | Clear::Both) {
-                    self.side_sums[1] = 0.0;
-                }
-                self.side_sums[direction as usize] += width;
-                self.contribution = self.contribution.max(self.side_sums[0] + self.side_sums[1]);
-            }
-            AvailableSpace::MinContent => self.contribution = self.contribution.max(width),
-        };
-        self.widest = self.widest.max(width);
+        self.contribution = self.contribution.max(width);
+        // In a min-content container each float is in a band of its own
+        if self.available_width != AvailableSpace::MinContent {
+            // A float of a negative width leaves the space as it is
+            self.floats.push((width.max(0.0), direction, clear));
+        }
     }
 
-    /// Get the computed float contribution to intrinsic width
-    pub fn result(&self) -> f32 {
-        match self.available_width {
-            // Fit-content sizing: clamp the max-content contribution between the available
-            // width and the min-content contribution (floats narrow by wrapping onto new
-            // bands, but never below the widest single float).
-            AvailableSpace::Definite(available_width) => self.contribution.min(available_width).max(self.widest),
-            _ => self.contribution,
+    /// Add a box that is below the floats before it, or whose content goes around them
+    pub fn add_block(&mut self, width: f32) {
+        self.add_beside_floats(0.0);
+        self.contribution = self.contribution.max(width);
+    }
+
+    /// Add a box that avoids floats: it counts beside those before it that it does not clear
+    pub fn add_float_avoiding_box(&mut self, width: f32, clear: Clear) {
+        self.contribution = self.contribution.max(width);
+        if !self.floats.is_empty() && clear != Clear::None {
+            self.contribution = self.contribution.max(self.clamped(self.floats_width()));
+            self.clear_floats(clear);
         }
+        self.add_beside_floats(width);
+    }
+
+    /// Get the computed contribution to intrinsic width
+    pub fn result(mut self) -> f32 {
+        self.add_beside_floats(0.0);
+        self.contribution
+    }
+
+    /// Add the floats with a box of the passed width beside them, and have none beside the next one
+    fn add_beside_floats(&mut self, width: f32) {
+        if !self.floats.is_empty() {
+            self.contribution = self.contribution.max(self.clamped(self.floats_width() + width));
+            self.floats.clear();
+        }
+    }
+
+    /// The max-content contribution of several boxes next to each other in the container: they go
+    /// below each other rather than out of the available width
+    fn clamped(&self, width: f32) -> f32 {
+        match self.available_width {
+            AvailableSpace::Definite(available_width) => width.min(available_width),
+            _ => width,
+        }
+    }
+
+    /// The width of the floats next to each other. One that clears a side is below the floats
+    /// on that side, so its width does not add up with theirs.
+    fn floats_width(&self) -> f32 {
+        let mut widest = 0.0f32;
+        let mut side_sums = [0.0f32; 2];
+        for &(width, direction, clear) in &self.floats {
+            if clear != Clear::None {
+                widest = widest.max(side_sums[0] + side_sums[1]);
+            }
+            if matches!(clear, Clear::Left | Clear::Both) {
+                side_sums[0] = 0.0;
+            }
+            if matches!(clear, Clear::Right | Clear::Both) {
+                side_sums[1] = 0.0;
+            }
+            side_sums[direction as usize] += width;
+        }
+        widest.max(side_sums[0] + side_sums[1])
+    }
+
+    /// Drop the floats that a box with `clear` is below: those on a side it clears, and the ones
+    /// on the other side that one of them is below itself
+    fn clear_floats(&mut self, clear: Clear) {
+        let side = match clear {
+            Clear::None => return,
+            Clear::Both => return self.floats.clear(),
+            Clear::Left => FloatDirection::Left,
+            Clear::Right => FloatDirection::Right,
+        };
+        if let Some(last) = self.floats.iter().rposition(|&(_, direction, float_clear)| {
+            direction == side && float_clear != Clear::None && float_clear != clear
+        }) {
+            self.floats.drain(..=last);
+        }
+        self.floats.retain(|&(_, direction, _)| direction != side);
     }
 }

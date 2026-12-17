@@ -107,6 +107,11 @@ struct NodeData {
     /// Whether the node has context data associated with it or not
     pub(crate) has_context: bool,
 
+    /// Whether the node placed floats in the formatting context around it when it was last laid out or
+    /// measured, which its cached results do not say
+    #[cfg(feature = "float_layout")]
+    pub(crate) places_floats: bool,
+
     /// Out-of-flow (absolute/fixed) boxes whose containing block is this node,
     /// as recorded by the out-of-flow positioning pass
     pub(crate) hoisted_children: ChildrenVec<NodeId>,
@@ -128,6 +133,8 @@ impl NodeData {
             unrounded_layout: Layout::new(),
             final_layout: Layout::new(),
             has_context: false,
+            #[cfg(feature = "float_layout")]
+            places_floats: false,
             hoisted_children: new_const_children_vec(),
             detailed_layout_info: DetailedLayoutInfo::None,
         }
@@ -300,6 +307,19 @@ where
         #[cfg(feature = "float_layout")]
         let floats_before = block_ctx.as_deref().map(BlockContext::float_mark);
 
+        // The cache knows nothing of the floats beside a block, nor of those it places there, nor of the
+        // clearance of the blocks at its top: such a layout neither takes an entry nor leaves one
+        #[cfg(feature = "float_layout")]
+        let uncached = block_ctx.as_deref().is_some_and(|block_ctx| {
+            block_ctx.has_active_floats(0.0)
+                || block_ctx.depends_on_top_clearance()
+                || self.taffy.nodes[node_id.into()].places_floats
+        });
+        #[cfg(feature = "float_layout")]
+        if uncached {
+            self.taffy.nodes[node_id.into()].cache.clear();
+        }
+
         // We run the following wrapped in "compute_cached_layout", which will check the cache for an entry matching the node and inputs and:
         //   - Return that entry if exists
         //   - Else call the passed closure (below) to compute the result
@@ -346,12 +366,14 @@ where
             output
         });
 
-        // The floats a measured node placed in the formatting context around it are not in its size
         #[cfg(feature = "float_layout")]
-        if inputs.run_mode == RunMode::ComputeSize
-            && floats_before != block_ctx.as_deref().map(BlockContext::float_mark)
-        {
-            self.taffy.nodes[node_id.into()].cache.forget_measured();
+        if let Some(block_ctx) = block_ctx.as_deref() {
+            let node = &mut self.taffy.nodes[node_id.into()];
+            node.places_floats = floats_before != Some(block_ctx.float_mark());
+            // Nor is a layout that ended early
+            if uncached || node.places_floats || block_ctx.is_cut_short() {
+                node.cache.clear();
+            }
         }
 
         output
@@ -497,6 +519,13 @@ where
     #[inline(always)]
     fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_> {
         self.get_core_container_style(child_node_id)
+    }
+
+    /// A leaf without a context measures nothing
+    #[inline(always)]
+    fn has_no_content(&self, node_id: NodeId) -> bool {
+        let node = &self.taffy.nodes[node_id.into()];
+        !node.has_context && self.taffy.children[node_id.into()].is_empty()
     }
 
     #[inline(always)]

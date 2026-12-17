@@ -380,6 +380,27 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
         true
     }
 
+    /// Whether margins may collapse through the block node where its used height is zero. A tree can say no
+    /// by the computed height, as Gecko does (`nsBlockFrame::IsSelfEmpty`).
+    fn margins_may_collapse_through(&self, node_id: NodeId) -> bool {
+        let _ = node_id;
+        true
+    }
+
+    /// Whether the block node has no content but the children it lays out with
+    /// [`compute_block_layout`](crate::compute_block_layout), whose margins may collapse with its own
+    fn has_block_children(&self, node_id: NodeId) -> bool {
+        self.child_count(node_id) > 0
+    }
+
+    /// Whether the block node, which has no block children, has no content: no line it lays out holds
+    /// anything, so that margins collapse through it where its height lets them (`nsLineBox::IsEmpty`).
+    /// A tree that cannot tell before the layout says no.
+    fn has_no_content(&self, node_id: NodeId) -> bool {
+        let _ = node_id;
+        false
+    }
+
     /// Compute the specified node's size or full layout given the specified constraints
     #[cfg(feature = "block_layout")]
     fn compute_block_child_layout(
